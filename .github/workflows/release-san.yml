@@ -1,0 +1,133 @@
+name: Release pagefind-san
+
+on:
+  push:
+    tags:
+      - "v*-san*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create/publish (e.g. v1.6.0-san.1)"
+        required: true
+        default: "v1.6.0-san.1"
+        type: string
+      pagefind_version:
+        description: "Upstream Pagefind version string"
+        required: true
+        default: "1.6.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  WASM_PACK_VERSION: "v0.14.0"
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine tag and version
+        run: |
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RELEASE_TAG="${{ github.ref_name }}"
+            PF_VER="${RELEASE_TAG#v}"
+            PF_VER="${PF_VER%%-san*}"
+          else
+            RELEASE_TAG="${{ inputs.tag }}"
+            PF_VER="${{ inputs.pagefind_version }}"
+          fi
+          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
+          echo "GIT_VERSION=$PF_VER" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: linux-musl-${{ hashFiles('Cargo.lock', '**/Cargo.toml') }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Install musl tooling
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y musl-tools musl-dev
+
+      - name: Install Nightly Rust (for wasm build-std)
+        run: |
+          rustup toolchain install nightly --component rust-src --target wasm32-unknown-unknown
+
+      - name: Install Stable Rust (musl target)
+        run: |
+          rustup toolchain install stable --target x86_64-unknown-linux-musl
+          rustup default stable
+
+      - name: Install wasm-pack
+        uses: jetli/wasm-pack-action@v0.4.0
+        with:
+          version: ${{ env.WASM_PACK_VERSION }}
+
+      - name: Apply version to crates/packages
+        run: node ./.backstage/version.cjs
+
+      - name: Build Coupled JS
+        working-directory: ./pagefind_web_js
+        run: npm ci && npm run build-coupled
+
+      - name: Build WASM
+        working-directory: ./pagefind_web
+        run: ./local_build.sh
+
+      - name: Build UI
+        working-directory: ./pagefind_ui/default
+        run: npm ci && npm run build
+
+      - name: Build Modular UI
+        working-directory: ./pagefind_ui/modular
+        run: npm ci && npm run build
+
+      - name: Build Component UI
+        working-directory: ./pagefind_ui/component
+        run: npm ci && npm run build
+
+      - name: Build Playground
+        working-directory: ./pagefind_playground
+        run: npm ci && npm run build
+
+      - name: Test Web
+        working-directory: ./pagefind_web
+        run: cargo test --release
+
+      - name: Build pagefind_extended (x86_64-unknown-linux-musl)
+        working-directory: ./pagefind
+        run: cargo build --release --target x86_64-unknown-linux-musl --features extended
+
+      - name: Test pagefind lib
+        working-directory: ./pagefind
+        run: cargo test --release --target x86_64-unknown-linux-musl --features extended --lib
+
+      - name: Package binary
+        run: |
+          cp target/x86_64-unknown-linux-musl/release/pagefind target/x86_64-unknown-linux-musl/release/pagefind_extended
+          ASSET_NAME="pagefind_extended-v${GIT_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+          tar czf "$ASSET_NAME" -C target/x86_64-unknown-linux-musl/release pagefind_extended
+          sha256sum "$ASSET_NAME" > "${ASSET_NAME}.sha256"
+          echo "ASSET_NAME=$ASSET_NAME" >> "$GITHUB_ENV"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: ${{ env.RELEASE_TAG }}
+          files: |
+            ${{ env.ASSET_NAME }}
+            ${{ env.ASSET_NAME }}.sha256

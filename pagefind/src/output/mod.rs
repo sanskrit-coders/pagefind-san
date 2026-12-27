@@ -7,6 +7,7 @@ use crate::{SearchOptions, PAGEFIND_VERSION};
 use flate2::write::GzEncoder; // TODO: Replace flate2 with async-compression since we
 use flate2::Compression; //   // require that crate for the input compression anyway.
 use futures::future::join_all;
+use rayon::prelude::*;
 use std::collections::BTreeMap;
 use include_dir::{include_dir, Dir};
 use minifier::js::minify;
@@ -321,7 +322,18 @@ impl PagefindIndexes {
             WriteBehavior::Immutable
         };
 
-        let mut files = vec![write(
+        if !synthetic {
+            for sub in ["", "fragment", "index", "filter"] {
+                let dir = if sub.is_empty() {
+                    outdir.clone()
+                } else {
+                    outdir.join(sub)
+                };
+                std::fs::create_dir_all(&dir).unwrap();
+            }
+        }
+
+        let mut tasks: Vec<(PathBuf, Vec<&[u8]>, Compress, WriteBehavior)> = vec![(
             outdir.join(format!("pagefind.{}.pf_meta", &self.meta_index.0)),
             vec![&self.meta_index.1],
             Compress::GZ,
@@ -330,7 +342,7 @@ impl PagefindIndexes {
 
         if self.language != "unknown" {
             if let Some(wasm_path) = self.lang_wasm_path() {
-                files.push(write(
+                tasks.push((
                     outdir.join(format!("wasm.{}.pagefind", self.language)),
                     vec![WEB_WASM_FILES
                         .get_file(wasm_path)
@@ -352,8 +364,8 @@ impl PagefindIndexes {
             }
         }
 
-        files.extend(self.fragments.iter().map(|(hash, fragment)| {
-            write(
+        tasks.extend(self.fragments.iter().map(|(hash, fragment)| {
+            (
                 outdir.join(format!("fragment/{}.pf_fragment", hash)),
                 vec![fragment.as_bytes()],
                 Compress::GZ,
@@ -361,28 +373,77 @@ impl PagefindIndexes {
             )
         }));
 
-        files.extend(self.word_indexes.iter().map(|(hash, index)| {
-            write(
+        tasks.extend(self.word_indexes.iter().map(|(hash, index)| {
+            (
                 outdir.join(format!("index/{}.pf_index", hash)),
-                vec![index],
+                vec![index.as_slice()],
                 Compress::GZ,
                 immutable_write_behaviour,
             )
         }));
 
-        files.extend(self.filter_indexes.iter().map(|(hash, index)| {
-            write(
+        tasks.extend(self.filter_indexes.iter().map(|(hash, index)| {
+            (
                 outdir.join(format!("filter/{}.pf_filter", hash)),
-                vec![index],
+                vec![index.as_slice()],
                 Compress::GZ,
                 immutable_write_behaviour,
             )
         }));
 
-        let output_files = join_all(files).await;
+        let output_files: Vec<Option<SyntheticFile>> = tasks
+            .into_par_iter()
+            .map(|(filename, content_chunks, compression, write_behavior)| {
+                write_sync(filename, content_chunks, compression, write_behavior)
+            })
+            .collect();
+
         if synthetic {
             Some(output_files.into_iter().flatten().collect())
         } else {
+            None
+        }
+    }
+}
+
+fn write_sync(
+    filename: PathBuf,
+    content_chunks: Vec<&[u8]>,
+    compression: Compress,
+    write_behavior: WriteBehavior,
+) -> Option<SyntheticFile> {
+    match write_behavior {
+        WriteBehavior::Synthetic => {}
+        WriteBehavior::Immutable if filename.exists() => return None,
+        WriteBehavior::Immutable | WriteBehavior::Disk => {}
+    };
+
+    let bytes = match compression {
+        Compress::GZ => {
+            let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+            for chunk in content_chunks {
+                gz.write_all(b"pagefind_dcd").unwrap();
+                gz.write_all(chunk).unwrap();
+            }
+            gz.finish().ok()?
+        }
+        Compress::None => content_chunks.into_iter().flatten().copied().collect(),
+    };
+
+    match write_behavior {
+        WriteBehavior::Synthetic => Some(SyntheticFile {
+            filename,
+            contents: bytes,
+        }),
+        WriteBehavior::Immutable | WriteBehavior::Disk => {
+            let mut attempt = 0;
+            while let Err(e) = std::fs::write(&filename, &bytes) {
+                attempt += 1;
+                if attempt >= 10 {
+                    panic!("Failed to write {}: {e}", filename.display());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
             None
         }
     }

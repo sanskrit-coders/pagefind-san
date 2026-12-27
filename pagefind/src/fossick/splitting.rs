@@ -305,52 +305,48 @@ fn katakana_suffixes(word: &str) -> Vec<&str> {
 }
 
 /// Normalize diacritics, if required, before indexing
-/// (context: we index "café" as "cafe" for retrieval purposes,
+/// (context: we index "café" as "cafe" and "rāma" as "rama" for retrieval purposes,
 /// but we do still store each variant in the index,
-/// so matching diacritics are preferred when ranking search results)
+/// so matching diacritics are preferred when ranking search results).
+/// Restricted to Roman/Latin characters so non-Roman scripts (Devanagari, Kannada,
+/// Tamil, etc.) do not have their vowel signs, virama/halant, or anusvara stripped.
+fn is_latin_base(c: char) -> bool {
+    c.is_ascii_alphabetic()
+        || matches!(
+            c as u32,
+            0x00C0..=0x024F | 0x1E00..=0x1EFF | 0x2C60..=0x2C7F | 0xA720..=0xA7FF
+        )
+}
+
 fn normalize_diacritics(word: &str) -> Option<String> {
-    if word.is_ascii() || !has_decomposition(word) {
+    if word.is_ascii() || !word.chars().any(is_latin_base) {
         return None;
     }
 
-    // The kana voiced/semi-voiced sound marks are combining marks, but they
-    // distinguish words, so they are kept
-    let stripped: String = word
-        .nfd()
-        .filter(|c| {
-            !unicode_normalization::char::is_combining_mark(*c)
-                || matches!(*c, '\u{3099}' | '\u{309A}')
-        })
-        .collect();
+    let mut stripped = String::with_capacity(word.len());
+    let mut prev_is_latin = false;
+    let mut modified = false;
 
-    // Recompose when kana voiced/semi-voiced sound marks survived,
-    // otherwise we conflate バンド ("band") and ハンド ("hand").
-    // Leave everything else decomposed for better search, for example in Hangul,
-    // jamo are letters rather than combining marks. Composing them into syllable
-    // blocks would stop a partially-typed syllable being a prefix of the indexed word
-    let normalized = if stripped.chars().any(|c| matches!(c, '\u{3099}' | '\u{309A}')) {
-        stripped.nfc().collect::<String>()
-    } else {
-        stripped
-    };
-
-    if normalized != word {
-        Some(normalized)
-    } else {
-        None
-    }
-}
-
-fn has_decomposition(word: &str) -> bool {
-    word.chars().any(|c| {
-        unicode_normalization::char::is_combining_mark(c) || {
-            let mut decomposes = false;
-            unicode_normalization::char::decompose_canonical(c, |part| {
-                decomposes = decomposes || part != c;
-            });
-            decomposes
+    for c in word.nfd() {
+        if unicode_normalization::char::is_combining_mark(c) {
+            if prev_is_latin {
+                modified = true;
+                continue;
+            }
+            stripped.push(c);
+        } else {
+            prev_is_latin = is_latin_base(c);
+            stripped.push(c);
         }
-    })
+    }
+
+    if modified {
+        let normalized: String = stripped.nfc().collect();
+        if normalized != word {
+            return Some(normalized);
+        }
+    }
+    None
 }
 
 fn get_discrete_words<S: AsRef<str>>(s: S) -> (String, Option<Vec<String>>) {
@@ -517,28 +513,19 @@ mod tests {
     }
 
     #[test]
-    fn diacritics_are_normalized_like_the_search_query() {
-        // Latin marks are stripped
+    fn diacritics_are_normalized_for_roman_only() {
+        // Latin marks are stripped (including IAST)
         assert_eq!(normalize_diacritics("café"), Some("cafe".to_string()));
-        // Kana voiced sound marks are kept, and recomposed
+        assert_eq!(normalize_diacritics("rāma"), Some("rama".to_string()));
+        assert_eq!(normalize_diacritics("kṛṣṇa"), Some("krsna".to_string()));
+        // Non-Roman scripts preserve their vowel signs, virama, marks, etc.
+        assert_eq!(normalize_diacritics("रामायणम्"), None);
+        assert_eq!(normalize_diacritics("गच्छेत्यतो"), None);
+        assert_eq!(normalize_diacritics("ರಾಮಾಯಣಮ್"), None);
+        assert_eq!(normalize_diacritics("ராமாயணம்"), None);
         assert_eq!(normalize_diacritics("バンド"), None);
-        assert_eq!(
-            normalize_diacritics("ハ\u{3099}ント\u{3099}"),
-            Some("バンド".to_string())
-        );
-        // Hangul is left decomposed, so that a partially typed syllable is a
-        // prefix of the indexed word
-        assert_eq!(
-            normalize_diacritics("한"),
-            Some("\u{1112}\u{1161}\u{11AB}".to_string())
-        );
-        // Han has nothing to normalize
         assert_eq!(normalize_diacritics("東京"), None);
-        // Thai marks are stripped, as they are from the search query
-        assert_eq!(
-            normalize_diacritics("วิกิพีเดีย"),
-            Some("วกพเดย".to_string())
-        );
+        assert_eq!(normalize_diacritics("วิกิพีเดีย"), None);
     }
 
     #[test]
@@ -575,8 +562,8 @@ mod tests {
         };
 
         assert_eq!(cross("校", Some("學")), "學校");
-        // The stored word is stemmed, which for Thai strips the marks
-        assert_eq!(cross("เดีย", Some("พี")), "พเ");
+        // Non-Roman marks are preserved (only Roman diacritics are stripped)
+        assert_eq!(cross("เดีย", Some("พี")), "พีเ");
         // Nothing to span at the start of a run of text
         assert_eq!(cross("學校", None), "");
         // Latin text and punctuation don't span

@@ -12,11 +12,15 @@ const asyncSleep = async (ms = 100) => {
 };
 
 const normalizeDiacritics = (str: string): string => {
-  // e.g. "café" -> "cafe"
-  // Kana voiced/semi-voiced sound marks distinguish words and must be kept
-  const stripped = str.normalize("NFD").replace(/(?![\u3099\u309A])\p{M}/gu, "");
-  // Recompose when kana voiced/semi-voiced sound marks survived
-  return /[\u3099\u309A]/.test(stripped) ? stripped.normalize("NFC") : stripped;
+  // e.g. "café" -> "cafe", "rāma" -> "rama"
+  // Only strip combining marks on Roman/Latin text so Indic/non-Roman vowel signs, halant, etc. stay intact
+  if (!/\p{Script=Latin}/u.test(str)) {
+    return str;
+  }
+  const stripped = str
+    .normalize("NFD")
+    .replace(/(\p{Script=Latin})\p{M}+/gu, "$1");
+  return stripped.normalize("NFC");
 };
 
 // Environment detection
