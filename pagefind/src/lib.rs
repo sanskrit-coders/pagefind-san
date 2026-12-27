@@ -35,6 +35,7 @@ struct SearchState {
     options: SearchOptions,
     fossicked_pages: Vec<FossickedData>,
     built_indexes: Vec<PagefindIndexes>,
+    has_default_ui_reference: bool,
 }
 
 impl SearchState {
@@ -43,6 +44,7 @@ impl SearchState {
             options,
             fossicked_pages: vec![],
             built_indexes: vec![],
+            has_default_ui_reference: false,
         }
     }
 
@@ -161,22 +163,40 @@ impl SearchState {
             }
         }
 
+        self.has_default_ui_reference = self
+            .fossicked_pages
+            .iter()
+            .any(|p| p.has_default_ui_reference);
+
         log.status("[Reading languages]");
 
-        let pages_with_data = self.fossicked_pages.iter().filter(|d| {
-            if used_custom_body && !d.has_custom_body && !d.force_inclusion {
-                return false;
-            }
-            !d.word_data.is_empty()
-        });
-
         let mut language_map: HashMap<String, Vec<fossick::FossickedData>> = HashMap::new();
-        for page in pages_with_data {
-            let language = page.language.clone();
-            if let Some(lang_pages) = language_map.get_mut(&language) {
-                lang_pages.push(page.clone());
-            } else {
-                language_map.insert(language, vec![page.clone()]);
+        if self.options.running_as_service {
+            let pages_with_data = self.fossicked_pages.iter().filter(|d| {
+                if used_custom_body && !d.has_custom_body && !d.force_inclusion {
+                    return false;
+                }
+                !d.word_data.is_empty()
+            });
+            for page in pages_with_data {
+                language_map
+                    .entry(page.language.clone())
+                    .or_default()
+                    .push(page.clone());
+            }
+        } else {
+            let fossicked_pages = std::mem::take(&mut self.fossicked_pages);
+            for page in fossicked_pages {
+                if used_custom_body && !page.has_custom_body && !page.force_inclusion {
+                    continue;
+                }
+                if page.word_data.is_empty() {
+                    continue;
+                }
+                language_map
+                    .entry(page.language.clone())
+                    .or_default()
+                    .push(page);
             }
         }
 

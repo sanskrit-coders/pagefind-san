@@ -51,7 +51,7 @@ pub fn get_indexable_words(
         });
     }
 
-    let possibly_compound = raw_word.chars().any(|c| !c.is_alphanumeric())
+    let possibly_compound = raw_word.chars().any(|c| !is_word_char(c))
         || raw_word.chars().skip(1).any(|c| c.is_uppercase());
 
     if !possibly_compound {
@@ -175,10 +175,14 @@ pub fn get_indexable_cross_bigram(
     Some(bigram)
 }
 
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || unicode_normalization::char::is_combining_mark(c)
+}
+
 fn normalize_word(raw_word: &str, include_characters: &[char]) -> String {
     let mut normalized_word = String::with_capacity(raw_word.len());
     for mut c in raw_word.chars() {
-        let is_alpha = c.is_alphanumeric();
+        let is_alpha = is_word_char(c);
         if is_alpha || include_characters.contains(&c) {
             c.make_ascii_lowercase();
             if c.is_uppercase() {
@@ -354,7 +358,7 @@ fn get_discrete_words<S: AsRef<str>>(s: S) -> (String, Option<Vec<String>>) {
 
     let words = s
         .as_ref()
-        .replace(|c: char| c.is_ascii_punctuation(), " ")
+        .replace(|c: char| c.is_ascii_punctuation() || matches!(c, '।' | '॥'), " ")
         .to_case(Case::Lower)
         .split_whitespace()
         .collect::<Vec<_>>()

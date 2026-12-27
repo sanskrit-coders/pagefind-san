@@ -146,10 +146,15 @@ pub async fn build_indexes(
     let meta_fields_ref = meta.meta_fields.clone();
     let language_ref = language.clone();
 
-    // Process pages in parallel - each page builds its own word map
-    let page_results: Vec<PageProcessingResult> = pages
-        .into_par_iter()
-        .map(|page| {
+    // Process pages in bounded parallel batches so per-page word maps are freed promptly.
+    const PAGE_BATCH_SIZE: usize = 64;
+    pages.reverse();
+    while !pages.is_empty() {
+        let mut batch = pages.split_off(pages.len().saturating_sub(PAGE_BATCH_SIZE));
+        batch.reverse();
+        let page_results: Vec<PageProcessingResult> = batch
+            .into_par_iter()
+            .map(|page| {
             let mut local_word_map: HashMap<String, PackedWord> = HashMap::new();
 
             // Meta field IDs were assigned per-page,
@@ -380,6 +385,7 @@ pub async fn build_indexes(
             }
         }
         fragment_hashes.insert(short_hash.to_string(), encoded_page);
+    }
     }
 
     // Sort pages within each word by page_number to maintain correct order after parallel processing

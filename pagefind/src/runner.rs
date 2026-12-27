@@ -98,10 +98,7 @@ pub async fn run_indexer() -> Result<()> {
                     _ = &runner.write_files(Some(old_bundle_location)).await;
                 }
 
-                let has_default_ui = runner
-                    .fossicked_pages
-                    .iter()
-                    .any(|p| p.has_default_ui_reference);
+                let has_default_ui = runner.has_default_ui_reference;
 
                 if has_default_ui {
                     logger.status(&crate::logging::boxed(
