@@ -18,7 +18,7 @@
     "bcp-47": "^2.1.2",
     "esbuild": "^0.28.1",
     "esbuild-plugin-import-glob": "^0.1.1",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "files": [
     "npm_dist/**",
