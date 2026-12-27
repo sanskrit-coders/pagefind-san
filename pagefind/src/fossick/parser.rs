@@ -100,6 +100,7 @@ struct DomParsingNode {
     weight: Option<String>,
     anchor_ids: Option<Vec<String>>,
     status: NodeStatus,
+    keep_ignored_text: bool,
 }
 
 /// The search-relevant data that was retrieved from the given input
@@ -250,20 +251,38 @@ impl<'a> DomParser<'a> {
                                 None
                             };
 
-                            if let Some(this_node_anchor_id) = anchor_id {
-                                if let Some(existing) = node_anchors.as_mut() {
-                                    existing.push(this_node_anchor_id);
-                                } else {
-                                    node_anchors = Some(vec![this_node_anchor_id]);
+                            let is_heading_anchor = matches!(
+                                tag_name.as_str(),
+                                "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                            );
+                            if is_heading_anchor {
+                                if let Some(this_node_anchor_id) = anchor_id {
+                                    if let Some(existing) = node_anchors.as_mut() {
+                                        existing.push(this_node_anchor_id);
+                                    } else {
+                                        node_anchors = Some(vec![this_node_anchor_id]);
+                                    }
                                 }
                             }
 
+                            let effective_status = match parent_status {
+                                NodeStatus::Excluded => parent_status,
+                                _ => status,
+                            };
+                            let has_own_metadata = filter.is_some()
+                                || meta.is_some()
+                                || default_meta.is_some()
+                                || sort.is_some();
+                            let keep_ignored_text = effective_status != NodeStatus::Excluded
+                                && (has_own_metadata
+                                    || tag_name == "title"
+                                    || tag_name == "h1"
+                                    || (effective_status == NodeStatus::Ignored
+                                        && parent_node.keep_ignored_text));
+
                             let node = Rc::new(RefCell::new(DomParsingNode{
                                 parent: Some(Rc::clone(&data.current_node)),
-                                status: match parent_status {
-                                    NodeStatus::Excluded => parent_status,
-                                    _ => status,
-                                },
+                                status: effective_status,
                                 filter,
                                 meta,
                                 default_meta,
@@ -271,6 +290,7 @@ impl<'a> DomParser<'a> {
                                 anchor_ids: node_anchors,
                                 current_value: String::default(),
                                 weight,
+                                keep_ignored_text,
                             }));
 
                             drop(parent_node);
@@ -517,10 +537,12 @@ impl<'a> DomParser<'a> {
                     enclose! { (data) text!(&options.root_selector, move |el| {
                         let mut data = data.borrow_mut();
                         let mut node = data.current_node.borrow_mut();
+                        let node_is_ignored = node.status == NodeStatus::Ignored || node.status == NodeStatus::Excluded;
+                        if node_is_ignored && !node.keep_ignored_text {
+                            return Ok(());
+                        }
                         let element_text = el.as_str();
                         node.current_value.push_str(element_text);
-
-                        let node_is_ignored = node.status == NodeStatus::Ignored || node.status == NodeStatus::Excluded;
 
                         if !node_is_ignored && node.anchor_ids.is_some() {
                             let anchor_ids = node.anchor_ids.clone().unwrap();

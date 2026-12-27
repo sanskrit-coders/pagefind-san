@@ -74,7 +74,9 @@ pub async fn build_indexes(
             - Sort the `pages` array and output the page numbers to `alternate_sorts`
     */
 
-    let mut word_map: HashMap<String, PackedWord> = HashMap::new();
+    const MERGE_SHARDS: usize = 16;
+    let mut word_shards: Vec<HashMap<String, PackedWord>> =
+        (0..MERGE_SHARDS).map(|_| HashMap::new()).collect();
     let mut filter_map: HashMap<String, HashMap<String, Vec<usize>>> = HashMap::new();
     let mut fragment_hashes: HashMap<String, IntermediaryPageData> = HashMap::new();
     let mut fragments: Vec<(usize, (String, IntermediaryPageData))> = Vec::new();
@@ -327,31 +329,13 @@ pub async fn build_indexes(
         })
         .collect();
 
-    // Merge results sequentially
+    // Distribute each batch into deterministic hash shards and merge in parallel.
+    let mut batch_shards: Vec<Vec<(String, PackedWord)>> =
+        (0..MERGE_SHARDS).map(|_| Vec::new()).collect();
     for result in page_results {
-        // Merge word maps using Entry API to avoid unnecessary clones
         for (word, packed) in result.word_map {
-            match word_map.entry(word) {
-                hashbrown::hash_map::Entry::Occupied(mut entry) => {
-                    let existing = entry.get_mut();
-                    existing.pages.extend(packed.pages); // Move, not clone
-                                                         // Merge additional_variants
-                    for variant in packed.additional_variants {
-                        if let Some(existing_variant) = existing
-                            .additional_variants
-                            .iter_mut()
-                            .find(|v| v.form == variant.form)
-                        {
-                            existing_variant.pages.extend(variant.pages);
-                        } else {
-                            existing.additional_variants.push(variant);
-                        }
-                    }
-                }
-                hashbrown::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(packed);
-                }
-            }
+            let idx = word_shard_index(word.as_bytes(), MERGE_SHARDS);
+            batch_shards[idx].push((word, packed));
         }
 
         // Merge filter entries using or_default for cleaner code
@@ -386,15 +370,59 @@ pub async fn build_indexes(
         }
         fragment_hashes.insert(short_hash.to_string(), encoded_page);
     }
+
+    word_shards
+        .par_iter_mut()
+        .zip(batch_shards.into_par_iter())
+        .for_each(|(shard_map, items)| {
+            for (word, packed) in items {
+                match shard_map.entry(word) {
+                    hashbrown::hash_map::Entry::Occupied(mut entry) => {
+                        let existing = entry.get_mut();
+                        existing.pages.extend(packed.pages); // Move, not clone
+                        // Merge additional_variants
+                        for variant in packed.additional_variants {
+                            if let Some(existing_variant) = existing
+                                .additional_variants
+                                .iter_mut()
+                                .find(|v| v.form == variant.form)
+                            {
+                                existing_variant.pages.extend(variant.pages);
+                            } else {
+                                existing.additional_variants.push(variant);
+                            }
+                        }
+                    }
+                    hashbrown::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(packed);
+                    }
+                }
+            }
+        });
     }
 
-    // Sort pages within each word by page_number to maintain correct order after parallel processing
-    for packed_word in word_map.values_mut() {
-        packed_word.pages.sort_by_key(|p| p.page_number);
-        for variant in &mut packed_word.additional_variants {
-            variant.pages.sort_by_key(|p| p.page_number);
+    // Pages were merged in strictly ascending page_number order; verify in debug builds
+    // and only sort any rare out-of-order entry in parallel.
+    word_shards.par_iter_mut().for_each(|shard_map| {
+        for packed_word in shard_map.values_mut() {
+            if packed_word
+                .pages
+                .windows(2)
+                .any(|w| w[0].page_number > w[1].page_number)
+            {
+                packed_word.pages.sort_by_key(|p| p.page_number);
+            }
+            for variant in &mut packed_word.additional_variants {
+                if variant
+                    .pages
+                    .windows(2)
+                    .any(|w| w[0].page_number > w[1].page_number)
+                {
+                    variant.pages.sort_by_key(|p| p.page_number);
+                }
+            }
         }
-    }
+    });
 
     fragments.extend(
         fragment_hashes
@@ -518,8 +546,8 @@ pub async fn build_indexes(
     }
 
     // TODO: Parameterize these chunk sizes via byte size rather than word count
-    let word_count = word_map.len();
-    let chunks = chunk_index(word_map, options.index_chunk_size);
+    let word_count: usize = word_shards.iter().map(|s| s.len()).sum();
+    let chunks = chunk_index_shards(word_shards, options.index_chunk_size);
     meta.index_chunks = chunk_meta(&chunks);
 
     // Encode word index chunks in parallel (delta encoding + CBOR serialization)
@@ -641,14 +669,32 @@ fn positions_to_packed_page(mut positions: Vec<FossickedWord>, page_number: usiz
     }
 }
 
+fn word_shard_index(bytes: &[u8], shards: usize) -> usize {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    ((h >> 32) as usize) & (shards - 1)
+}
+
+#[cfg(test)]
 fn chunk_index(word_map: HashMap<String, PackedWord>, chunk_size: usize) -> Vec<Vec<PackedWord>> {
-    // Accumulate into HashMap for O(1) inserts, then sort once before encoding
-    // to produce a stable hash without paying BTreeMap's per-insert overhead.
-    let mut words = word_map
-        .into_iter()
-        .map(|(_, w)| w)
-        .collect::<Vec<PackedWord>>();
-    words.sort_by_key(|w| w.word.clone());
+    chunk_index_shards(vec![word_map], chunk_size)
+}
+
+fn chunk_index_shards(
+    word_shards: Vec<HashMap<String, PackedWord>>,
+    chunk_size: usize,
+) -> Vec<Vec<PackedWord>> {
+    // Accumulate into sharded HashMaps for O(1) parallel inserts, then sort once in parallel
+    // without cloning String keys.
+    let total: usize = word_shards.iter().map(|s| s.len()).sum();
+    let mut words = Vec::with_capacity(total);
+    for shard in word_shards {
+        words.extend(shard.into_values());
+    }
+    words.par_sort_unstable_by(|a, b| a.word.cmp(&b.word));
 
     let mut index_chunks = Vec::new();
 
