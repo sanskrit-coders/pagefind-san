@@ -3,9 +3,111 @@ declare var pagefind_version: string;
 
 import type * as internal from "pagefindWebInternal";
 
+import Sanscript from "@indic-transliteration/sanscript";
 import gunzip from "./gz.js";
 import { build_excerpt, calculate_excerpt_region } from "./excerpt";
 import { calculate_sub_results } from "./sub_results.js";
+
+const brahmicSchemeForCodePoint = (cp: number): string | null => {
+  if ((cp >= 0x0900 && cp <= 0x097f) || (cp >= 0x1cd0 && cp <= 0x1cff) || (cp >= 0xa8e0 && cp <= 0xa8ff)) return "devanagari";
+  if (cp >= 0x0980 && cp <= 0x09ff) return "bengali";
+  if (cp >= 0x0a00 && cp <= 0x0a7f) return "gurmukhi";
+  if (cp >= 0x0a80 && cp <= 0x0aff) return "gujarati";
+  if (cp >= 0x0b00 && cp <= 0x0b7f) return "oriya";
+  if (cp >= 0x0b80 && cp <= 0x0bff) return "tamil";
+  if (cp >= 0x0c00 && cp <= 0x0c7f) return "telugu";
+  if (cp >= 0x0c80 && cp <= 0x0cff) return "kannada";
+  if (cp >= 0x0d00 && cp <= 0x0d7f) return "malayalam";
+  if (cp >= 0x0d80 && cp <= 0x0dff) return "sinhala";
+  if (cp >= 0x11180 && cp <= 0x111df) return "sharada";
+  if (cp >= 0x11300 && cp <= 0x1137f) return "grantha";
+  if (cp >= 0x11400 && cp <= 0x1147f) return "newa";
+  if (cp >= 0x11480 && cp <= 0x114df) return "tirhuta_maithili";
+  if (cp >= 0x11580 && cp <= 0x115ff) return "siddham";
+  if (cp >= 0x11600 && cp <= 0x1165f) return "modi";
+  if (cp >= 0x11000 && cp <= 0x1107f) return "brahmi";
+  if (cp >= 0x11080 && cp <= 0x110cf) return "kaithi";
+  return null;
+};
+
+const detectIndicScript = (text: string): string | null => {
+  for (const ch of text) {
+    const scheme = brahmicSchemeForCodePoint(ch.codePointAt(0)!);
+    if (scheme) return scheme;
+  }
+  return null;
+};
+
+const normalizeIastToIso = (text: string): string =>
+  text
+    .replace(/ṛ/g, "r̥")
+    .replace(/Ṛ/g, "R̥")
+    .replace(/ṝ/g, "r̥̄")
+    .replace(/Ṝ/g, "R̥̄")
+    .replace(/ṃ/g, "ṁ")
+    .replace(/Ṃ/g, "Ṁ");
+
+const brahmicToIso = (text: string): string => {
+  let out = "";
+  let currentScheme: string | null = null;
+  let buf = "";
+
+  const flush = () => {
+    if (!buf) return;
+    if (currentScheme) {
+      const cleaned = buf.replace(/[\u200c\u200d]/g, "");
+      out += Sanscript.t(cleaned, currentScheme, "iso");
+    } else {
+      out += normalizeIastToIso(buf);
+    }
+    buf = "";
+  };
+
+  for (const ch of text) {
+    const cp = ch.codePointAt(0)!;
+    const scheme = brahmicSchemeForCodePoint(cp);
+    if (scheme) {
+      if (currentScheme !== scheme) {
+        flush();
+        currentScheme = scheme;
+      }
+      buf += ch;
+    } else if (currentScheme && (cp === 0x200c || cp === 0x200d)) {
+      buf += ch;
+    } else {
+      if (currentScheme !== null) {
+        flush();
+        currentScheme = null;
+      }
+      buf += ch;
+    }
+  }
+  flush();
+  return out;
+};
+
+const ISO_DIACRITIC_RE = /[āīūṛṝḷḹēōṃṁḥṅñṭḍṇśṣḻêôẖᳶẏṟṉžʦẓĀĪŪṚṜḶḸĒŌṂṀḤṄÑṬḌṆŚṢḺÊÔ\u0304\u0307\u0323\u0325\u0310\u0331\u032d\u035f]/u;
+const WORD_OR_TAG_RE = /(<\/?mark>|&[a-zA-Z0-9#]+;|[A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u0300-\u036F\u035F]+(?:['-][A-Za-z\u00C0-\u024F\u1E00-\u1EFF\u0300-\u036F\u035F]+)*)/gu;
+
+const renderIsoInScript = (text: string, targetScript: string | null): string => {
+  if (!text || !targetScript) return text;
+  let inMark = false;
+  return text.replace(WORD_OR_TAG_RE, (tok) => {
+    if (tok === "<mark>") {
+      inMark = true;
+      return tok;
+    }
+    if (tok === "</mark>") {
+      inMark = false;
+      return tok;
+    }
+    if (tok.startsWith("&")) return tok;
+    if (inMark || ISO_DIACRITIC_RE.test(tok)) {
+      return Sanscript.t(normalizeIastToIso(tok), "iso", targetScript);
+    }
+    return tok;
+  });
+};
 
 const asyncSleep = async (ms = 100) => {
   return new Promise((r) => setTimeout(r, ms));
@@ -459,6 +561,7 @@ export class PagefindInstance {
     groupHash: string = "",
     weighted_locations: PagefindWordLocation[] = [],
     search_term: string,
+    result_script: string | null = null,
   ) {
     let fragment = (await this.cachedLoad(this.loaded_fragments, hash, () =>
       this._loadFragment(hash, groupHash),
@@ -478,7 +581,8 @@ export class PagefindInstance {
     if (!fragment.raw_url) {
       fragment.raw_url = fragment.url;
     }
-    fragment.url = this.processedUrl(fragment.raw_url, search_term);
+    const processed_url = this.processedUrl(fragment.raw_url, search_term);
+    fragment.url = processed_url;
 
     const excerpt_start = calculate_excerpt_region(
       weighted_locations,
@@ -502,7 +606,32 @@ export class PagefindInstance {
       this.excerptEllipsis,
     );
 
-    return fragment;
+    if (!result_script) {
+      return fragment;
+    }
+
+    const renderedMeta = fragment.meta
+      ? {
+          ...fragment.meta,
+          ...(fragment.meta.title
+            ? { title: renderIsoInScript(fragment.meta.title, result_script) }
+            : {}),
+        }
+      : fragment.meta;
+
+    return {
+      ...fragment,
+      url: processed_url,
+      meta: renderedMeta,
+      excerpt: renderIsoInScript(excerpts.excerpt, result_script),
+      plain_excerpt: renderIsoInScript(excerpts.plain_excerpt, result_script),
+      sub_results: fragment.sub_results.map((sr) => ({
+        ...sr,
+        title: sr.title ? renderIsoInScript(sr.title, result_script) : sr.title,
+        excerpt: renderIsoInScript(sr.excerpt, result_script),
+        plain_excerpt: renderIsoInScript(sr.plain_excerpt, result_script),
+      })),
+    };
   }
 
   fullUrl(raw: string) {
@@ -624,6 +753,10 @@ export class PagefindInstance {
     let ptr = await this.getPtr();
     let filter_only = term === null;
     term = term ?? "";
+    const resultScript = detectIndicScript(term);
+    if (resultScript) {
+      term = brahmicToIso(term);
+    }
     let exact_search = /^\s*".+"\s*$/.test(term);
     if (exact_search) {
       log(`Running an exact search`);
@@ -795,7 +928,13 @@ export class PagefindInstance {
         score: result.s * this.indexWeight,
         words: locations,
         data: async () =>
-          await this.loadFragment(result.p, result.g, weighted_locations, term),
+          await this.loadFragment(
+            result.p,
+            result.g,
+            weighted_locations,
+            term,
+            resultScript,
+          ),
       };
 
       if (result.params) {

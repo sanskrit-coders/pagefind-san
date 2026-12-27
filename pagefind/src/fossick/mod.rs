@@ -33,6 +33,7 @@ lazy_static! {
 
 pub mod parser;
 mod splitting;
+mod transliterate;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FossickedWord {
@@ -308,8 +309,11 @@ impl Fossicker {
             }
         }
 
-        let (content, word_data, anchors, word_count) = self.parse_digest(options);
         self.tidy_meta_and_filters();
+        if let Some(data) = self.data.as_mut() {
+            transliterate::transliterate_dom_result_to_iso(data);
+        }
+        let (content, word_data, anchors, word_count) = self.parse_digest(options);
 
         let data = self.data.unwrap();
 
