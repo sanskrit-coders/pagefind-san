@@ -8,12 +8,12 @@
     "build": "node _build.js"
   },
   "dependencies": {
-    "@tsconfig/svelte": "^5.0.8",
-    "@types/node": "^26.6.5",
+    "@tsconfig/svelte": "^5.0.9",
+    "@types/node": "^26.6.12",
     "esbuild": "^0.28.1",
     "esbuild-svelte": "^0.9.5",
-    "svelte": "^5.57.2",
+    "svelte": "^5.63.0",
 
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }
